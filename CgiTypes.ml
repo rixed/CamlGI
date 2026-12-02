@@ -62,6 +62,8 @@ type request = {
   uploads : (string, upload_data) Hashtbl.t;
   print_string : string -> unit;
   prerr_string : string -> unit;
+  (* Send what was printed so far (FCGI), or flush stdout (CGI): *)
+  flush : unit -> unit;
   mutable header_emitted_with_status : int option;
   (* FCGI output *)
   access : Mutex.t;

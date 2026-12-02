@@ -52,6 +52,10 @@ struct
 
   let print_string r s = r.print_string s
   let prerr_string r s = r.prerr_string s
+
+  let flush r =
+    if r.abort then raise Abort;
+    r.flush ()
 end
 
 

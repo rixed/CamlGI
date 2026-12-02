@@ -74,6 +74,10 @@ sig
 
   val print_string : t -> string -> unit
   val prerr_string : t -> string -> unit
+  val flush : t -> unit
+    (** Send what was printed so far to the web server now, rather than
+  when the request is over, as for a stream of events.
+  @raise Abort if the client is gone. *)
 end
 
 

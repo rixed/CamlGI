@@ -308,37 +308,6 @@ let handle_get_values fd record ~max_conns ~max_reqs ~multiplex =
 
 module Connection =
 struct
-  let add_request conn id version role flags =
-    if Hashtbl.mem conn.requests id then
-      (* Previous request still exist, cannot accept a new one! *)
-      raise Ignore_record
-    else begin
-      let stdout = Buffer.create 16384
-      and stderr = Buffer.create 4096 in
-      Hashtbl.add conn.requests id
-        { role = role;
-          gateway = FCGI version;
-          metavars = Hashtbl.create 18;
-          params = Hashtbl.create 10;
-          body = Bytes.empty;
-          content_type = "";
-          is_multipart = false;
-          uploads = Hashtbl.create 1;
-          print_string = Buffer.add_string stdout;
-          prerr_string = Buffer.add_string stderr;
-          header_emitted_with_status = None;
-          access = Mutex.create();
-          stdout = stdout;
-          stderr = stderr;
-          (* FCGI management *)
-          id = id;
-          keep_conn = flags land fcgi_keep_conn <> 0;
-          status = Get_params;
-          buf = Buffer.create 0xFFFF;
-          abort = false;
-        }
-    end
-
   let with_fd conn f =
     match conn.fd with
     | None -> ()
@@ -354,6 +323,51 @@ struct
     if and_close then
       (* FCGI protocol mandates an empty record to close the stream: *)
       output_string_unsafe fcgi_stream fd id ""
+
+  let with_lock m f =
+    Mutex.lock m;
+    Fun.protect ~finally:(fun () -> Mutex.unlock m) f
+
+  let add_request conn id version role flags =
+    if Hashtbl.mem conn.requests id then
+      (* Previous request still exist, cannot accept a new one! *)
+      raise Ignore_record
+    else begin
+      let stdout = Buffer.create 16384
+      and stderr = Buffer.create 4096
+      and access = Mutex.create () in
+      (* The thread handling the request prints and flushes while the one
+         handling the connection may flush, hence [access]: *)
+      let flush () =
+        with_lock access (fun () ->
+          with_fd conn (fun fd ->
+            flush_stream ~and_close:false fd id fcgi_stdout "stdout" stdout)) in
+      Hashtbl.add conn.requests id
+        { role = role;
+          gateway = FCGI version;
+          metavars = Hashtbl.create 18;
+          params = Hashtbl.create 10;
+          body = Bytes.empty;
+          content_type = "";
+          is_multipart = false;
+          uploads = Hashtbl.create 1;
+          print_string = (fun s ->
+            with_lock access (fun () -> Buffer.add_string stdout s));
+          prerr_string = (fun s ->
+            with_lock access (fun () -> Buffer.add_string stderr s));
+          flush;
+          header_emitted_with_status = None;
+          access = access;
+          stdout = stdout;
+          stderr = stderr;
+          (* FCGI management *)
+          id = id;
+          keep_conn = flags land fcgi_keep_conn <> 0;
+          status = Get_params;
+          buf = Buffer.create 0xFFFF;
+          abort = false;
+        }
+    end
 
   (* Try to flush all outputs -- but do not insist if it is locked by
      a thread processing a request. *)

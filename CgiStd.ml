@@ -111,6 +111,7 @@ let handle_request fork f conn =
     uploads = Hashtbl.create 1;
     print_string = Stdlib.print_string;
     prerr_string = Stdlib.prerr_string;
+    flush = (fun () -> Stdlib.flush Stdlib.stdout);
     header_emitted_with_status = None;
     (* FCGI ouput -- not used here *)
     access = Mutex.create();
