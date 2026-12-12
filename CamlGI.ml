@@ -299,6 +299,8 @@ let establish_server ?(max_conns=1) ?(max_reqs=1) ?sockaddr
       | CGI_std ->
           (* Normal CGI -- prepare a single request *)
           f { fd = Some Unix.stdin;
+              fd_lock = Mutex.create ();
+              fd_users = 0;
               max_conns = 1;
               max_reqs = 1;
               handle_requests = CgiStd.handle_request;

@@ -84,7 +84,10 @@ type request = {
 }
 
 type connection = {
-  mutable fd : Unix.file_descr option;
+  mutable fd : Unix.file_descr option; (* None once closed *)
+  (* Several threads share [fd]: use it only via [CgiFast.Connection]. *)
+  fd_lock : Mutex.t; (* protects [fd] and [fd_users] *)
+  mutable fd_users : int; (* how many are currently using [fd] *)
   max_conns : int;
   max_reqs : int;
   handle_requests : ((request -> unit) -> request -> unit) ->

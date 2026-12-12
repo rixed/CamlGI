@@ -220,8 +220,11 @@ let really_read fd len =
    outside the function. *)
 let padding_buffer = Bytes.create 256
 let rec read_padding fd len =
-  let r = Unix.read fd padding_buffer 0 len in
-  if r < len then read_padding fd (len - r)
+  if len > 0 then begin
+    let r = Unix.read fd padding_buffer 0 len in
+    if r = 0 then raise Client_closed;
+    read_padding fd (len - r)
+  end
 
 
 (* [input_record fd] returns the next record from the socket [fd]. *)
@@ -308,10 +311,32 @@ let handle_get_values fd record ~max_conns ~max_reqs ~multiplex =
 
 module Connection =
 struct
+  let with_lock m f =
+    Mutex.lock m;
+    Fun.protect ~finally:(fun () -> Mutex.unlock m) f
+
+  (* Return [Some (f fd)], or [None] if the connection is closed.
+     The file descriptor is really closed only when its last user is
+     done with it. *)
+  let use_fd conn f =
+    let acquire () =
+      if conn.fd <> None then conn.fd_users <- conn.fd_users + 1;
+      conn.fd
+    and release fd () =
+      conn.fd_users <- conn.fd_users - 1;
+      if conn.fd = None && conn.fd_users = 0 then begin
+        if debug then
+          Printf.eprintf "CamlGI: Closing fd %i\n%!" (Obj.magic fd);
+        try Unix.close fd with Unix.Unix_error _ -> ()
+      end in
+    match with_lock conn.fd_lock acquire with
+    | None -> None
+    | Some fd ->
+        Fun.protect ~finally:(fun () -> with_lock conn.fd_lock (release fd))
+          (fun () -> Some (f fd))
+
   let with_fd conn f =
-    match conn.fd with
-    | None -> ()
-    | Some fd -> f fd
+    use_fd conn f |> ignore
 
   let flush_stream ~and_close fd id fcgi_stream buf_name buf =
     if debug then
@@ -323,10 +348,6 @@ struct
     if and_close then
       (* FCGI protocol mandates an empty record to close the stream: *)
       output_string_unsafe fcgi_stream fd id ""
-
-  let with_lock m f =
-    Mutex.lock m;
-    Fun.protect ~finally:(fun () -> Mutex.unlock m) f
 
   let add_request conn id version role flags =
     if Hashtbl.mem conn.requests id then
@@ -391,8 +412,10 @@ struct
   let close_request conn id =
     with_fd conn (fun fd ->
       let req = Hashtbl.find conn.requests id in
-      flush_stream ~and_close:true fd id fcgi_stdout "stdout" req.stdout;
-      flush_stream ~and_close:true fd id fcgi_stderr "stderr" req.stderr;
+      (* The thread handling the connection may be in [try_flush]: *)
+      with_lock req.access (fun () ->
+        flush_stream ~and_close:true fd id fcgi_stdout "stdout" req.stdout;
+        flush_stream ~and_close:true fd id fcgi_stderr "stderr" req.stderr);
       free_request conn id)
 
   (* Send the error message [err_msg] and free the request. *)
@@ -409,11 +432,13 @@ struct
     req.print_string(error_html errn err_msg email);
     close_request conn req.id
 
+  (* No new use of the file descriptor is possible after this.  The
+     shutdown interrupts the threads blocked on it. *)
   let close_no_error conn =
     with_fd conn (fun fd ->
-      conn.fd <- None;
-      if debug then Printf.eprintf "CamlGI: Closing fd %i\n%!" (Obj.magic fd);
-      try Unix.close fd with _ -> ())
+      with_lock conn.fd_lock (fun () -> conn.fd <- None);
+      try Unix.shutdown fd Unix.SHUTDOWN_ALL
+      with Unix.Unix_error _ -> ())
 
   let abort_all conn =
     Hashtbl.iter (fun _id r -> r.abort <- true) conn.requests
@@ -606,12 +631,13 @@ let handle_requests fork f conn =
     end;
     Connection.try_flush conn;
   in
-  try
-    while conn.fd <> None do
-      let fd = Option.get conn.fd in
-      try handle_record(input_record fd)
-      with Ignore_record -> ()
-    done
+  let rec loop () =
+    match Connection.use_fd conn input_record with
+    | None -> ()
+    | Some record ->
+        (try handle_record record with Ignore_record -> ());
+        loop () in
+  try loop ()
   with
   | Client_closed ->
       (* TODO: Cancel the worker thread *)
@@ -650,6 +676,8 @@ let establish_server_socket sock ~max_conns ~max_reqs ~allow_body_in_get
     | Unix.ADDR_UNIX _ ->
         if fcgi_web_server_addrs = []
         then f { fd = Some fd;
+                 fd_lock = Mutex.create ();
+                 fd_users = 0;
                  max_conns = max_conns;
                  max_reqs = max_reqs;
                  handle_requests = handle_requests;
@@ -660,6 +688,8 @@ let establish_server_socket sock ~max_conns ~max_reqs ~allow_body_in_get
     | Unix.ADDR_INET(addr,_) ->
         if fcgi_web_server_addrs = [] || List.mem addr fcgi_web_server_addrs
         then f { fd = Some fd;
+                 fd_lock = Mutex.create ();
+                 fd_users = 0;
                  max_conns = max_conns;
                  max_reqs = max_reqs;
                  handle_requests = handle_requests;
@@ -676,6 +706,8 @@ let establish_server_socket sock ~max_conns ~max_reqs ~allow_body_in_get
 let establish_server_pipe fd ~max_conns ~max_reqs ~allow_body_in_get
     (f:connection -> unit) =
   f { fd = Some fd;
+      fd_lock = Mutex.create ();
+      fd_users = 0;
       max_conns = max_conns;
       max_reqs = max_reqs;
       handle_requests = handle_requests;
